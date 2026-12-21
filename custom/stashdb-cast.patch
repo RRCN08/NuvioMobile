@@ -1,0 +1,643 @@
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/DetailsDestinations.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/DetailsDestinations.kt
+index 52a9d57..b6b3856 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/DetailsDestinations.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/DetailsDestinations.kt
+@@ -90,11 +90,12 @@ internal fun DetailsDestination(
+         onPlayManually = onPlayManually,
+         onOpenMeta = onOpenMeta,
+         onCastClick = { person, avatarTransitionKey ->
+-            val tmdbId = person.tmdbId
+-            if (tmdbId != null && tmdbId > 0) {
++            val tmdbId = person.tmdbId?.takeIf { it > 0 }
++            val externalId = person.externalId?.takeIf { it.isNotBlank() }
++            if (tmdbId != null || externalId != null) {
+                 navController.navigate(
+                     PersonDetailRoute(
+-                        personId = tmdbId,
++                        personId = tmdbId ?: 0,
+                         personName = person.name,
+                         personPhoto = person.photo,
+                         castAvatarTransitionKey = avatarTransitionKey,
+@@ -106,6 +107,7 @@ internal fun DetailsDestination(
+                                 it.equals("Creator", ignoreCase = true) ||
+                                 it.equals(creatorRole, ignoreCase = true)
+                         } ?: false,
++                        externalId = externalId,
+                     ),
+                 )
+             }
+@@ -140,6 +142,7 @@ internal fun PersonDestination(
+     val onBack = rememberGuardedPopBackStack(navController, route)
+     PersonDetailScreen(
+         personId = route.personId,
++        externalId = route.externalId,
+         personName = route.personName,
+         initialProfilePhoto = route.personPhoto,
+         avatarTransitionKey = route.castAvatarTransitionKey,
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/AddonPersonService.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/AddonPersonService.kt
+new file mode 100644
+index 0000000..3eac252
+--- /dev/null
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/AddonPersonService.kt
+@@ -0,0 +1,111 @@
++package com.nuvio.app.features.details
++
++import com.nuvio.app.features.addons.AddonRepository
++import com.nuvio.app.features.addons.addonTransportBaseUrl
++import com.nuvio.app.features.addons.enabledAddons
++import com.nuvio.app.features.addons.encodeAddonPathSegment
++import com.nuvio.app.features.addons.fetchAddonResponseText
++import com.nuvio.app.features.addons.isWaitingForFirstEnabledManifest
++import com.nuvio.app.features.home.MetaPreview
++import com.nuvio.app.features.home.PosterShape
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.withTimeoutOrNull
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonArray
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.booleanOrNull
++import kotlinx.serialization.json.contentOrNull
++import kotlinx.serialization.json.intOrNull
++import kotlinx.serialization.json.jsonPrimitive
++
++internal data class AddonPersonPage(
++    val detail: PersonDetail,
++    val totalScenes: Int?,
++    val hasMore: Boolean,
++)
++
++internal object AddonPersonService {
++    private val json = Json { ignoreUnknownKeys = true }
++
++    suspend fun fetchPerson(
++        externalId: String,
++        fallbackName: String,
++        page: Int = 1,
++    ): AddonPersonPage? {
++        if (!externalId.startsWith("stashdb:performer:")) return null
++        val performerId = externalId.removePrefix("stashdb:performer:").trim()
++        if (performerId.isEmpty()) return null
++
++        AddonRepository.initialize()
++        val uiState = withTimeoutOrNull(4_000L) {
++            AddonRepository.uiState.first { state ->
++                !state.addons.isWaitingForFirstEnabledManifest()
++            }
++        } ?: AddonRepository.uiState.value
++
++        val addon = uiState.addons.enabledAddons().firstOrNull { candidate ->
++            val manifest = candidate.manifest ?: return@firstOrNull false
++            manifest.idPrefixes.any { it.equals("stashdb:", ignoreCase = true) } ||
++                manifest.resources.any { res ->
++                    res.idPrefixes.any { it.equals("stashdb:", ignoreCase = true) }
++                }
++        } ?: return null
++
++        val baseUrl = addonTransportBaseUrl(addon.manifestUrl).trimEnd('/')
++        val url = "$baseUrl/person/${performerId.encodeAddonPathSegment()}.json?page=$page"
++        val payload = runCatching { fetchAddonResponseText(url) }.getOrNull() ?: return null
++        val root = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return null
++
++        val scenes = (root["scenes"] as? JsonArray).orEmpty().mapNotNull { el ->
++            val obj = el as? JsonObject ?: return@mapNotNull null
++            val id = obj.str("id") ?: return@mapNotNull null
++            val name = obj.str("name") ?: return@mapNotNull null
++            val type = obj.str("type") ?: "movie"
++            val poster = obj.str("poster")
++            val bg = obj.str("background") ?: poster
++            val releaseInfo = obj.str("releaseInfo")
++            val shape = when (obj.str("posterShape")?.lowercase()) {
++                "landscape" -> PosterShape.Landscape
++                "square" -> PosterShape.Square
++                else -> PosterShape.Poster
++            }
++            MetaPreview(
++                id = id,
++                type = type,
++                name = name,
++                poster = poster,
++                banner = bg,
++                posterShape = shape,
++                description = obj.str("description"),
++                releaseInfo = releaseInfo,
++                rawReleaseDate = releaseInfo,
++                genres = (obj["genres"] as? JsonArray).orEmpty()
++                    .mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) },
++                landscapePoster = bg,
++                runtime = obj.str("runtime"),
++            )
++        }
++
++        val totalScenes = root["totalScenes"]?.jsonPrimitive?.intOrNull
++        val hasMore = root["hasMore"]?.jsonPrimitive?.booleanOrNull == true
++        return AddonPersonPage(
++            detail = PersonDetail(
++                tmdbId = 0,
++                name = root.str("name") ?: fallbackName,
++                biography = root.str("biography"),
++                birthday = root.str("birthday"),
++                deathday = root.str("deathday"),
++                placeOfBirth = root.str("placeOfBirth"),
++                profilePhoto = root.str("profilePhoto"),
++                knownFor = root.str("knownFor"),
++                movieCredits = scenes,
++                tvCredits = emptyList(),
++            ),
++            totalScenes = totalScenes,
++            hasMore = hasMore,
++        )
++    }
++
++    private fun JsonObject.str(key: String): String? =
++        this[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
++}
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/CastSharedTransition.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/CastSharedTransition.kt
+index ee0019a..188cb0d 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/CastSharedTransition.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/CastSharedTransition.kt
+@@ -3,9 +3,14 @@ package com.nuvio.app.features.details
+ internal fun castAvatarSharedTransitionKey(
+     personId: Int,
+     occurrenceIndex: Int? = null,
++): String = castAvatarSharedTransitionKey(personId.toString(), occurrenceIndex)
++
++internal fun castAvatarSharedTransitionKey(
++    personKey: String,
++    occurrenceIndex: Int? = null,
+ ): String =
+     if (occurrenceIndex != null) {
+-        "cast-avatar:$personId:$occurrenceIndex"
++        "cast-avatar:$personKey:$occurrenceIndex"
+     } else {
+-        "cast-avatar:$personId"
++        "cast-avatar:$personKey"
+     }
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsModels.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsModels.kt
+index 3214901..1de994e 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsModels.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsModels.kt
+@@ -76,7 +76,11 @@ data class MetaPerson(
+     val role: String? = null,
+     val photo: String? = null,
+     val tmdbId: Int? = null,
+-)
++    val externalId: String? = null,
++) {
++    val personNavigationKey: String?
++        get() = externalId?.takeIf { it.isNotBlank() } ?: tmdbId?.takeIf { it > 0 }?.toString()
++}
+ 
+ data class MetaCompany(
+     val name: String,
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsParser.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsParser.kt
+index 1b3a5f3..ed869a6 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsParser.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/MetaDetailsParser.kt
+@@ -195,6 +195,7 @@ internal object MetaDetailsParser {
+                             role = element.string("character")?.trim()?.takeIf(String::isNotBlank),
+                             photo = element.string("photo")?.trim()?.takeIf(String::isNotBlank),
+                             tmdbId = (element["tmdbId"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 },
++                            externalId = element.string("id")?.trim()?.takeIf(String::isNotBlank),
+                         )
+                     }
+                     is JsonPrimitive -> element.contentOrNull
+@@ -229,6 +230,7 @@ internal object MetaDetailsParser {
+                         role = existing.role ?: person.role,
+                         photo = existing.photo ?: person.photo,
+                         tmdbId = existing.tmdbId ?: person.tmdbId,
++                        externalId = existing.externalId ?: person.externalId,
+                     )
+                 }
+             }
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/PersonDetailScreen.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/PersonDetailScreen.kt
+index 79fa2f6..fd50fa7 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/PersonDetailScreen.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/PersonDetailScreen.kt
+@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.BoxWithConstraints
+ import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
+ import androidx.compose.foundation.layout.Row
+ import androidx.compose.foundation.layout.Spacer
+ import androidx.compose.foundation.layout.WindowInsets
+@@ -23,6 +24,11 @@ import androidx.compose.foundation.layout.size
+ import androidx.compose.foundation.layout.statusBars
+ import androidx.compose.foundation.layout.width
+ import androidx.compose.foundation.layout.windowInsetsPadding
++import androidx.compose.foundation.lazy.grid.GridCells
++import androidx.compose.foundation.lazy.grid.GridItemSpan
++import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
++import androidx.compose.foundation.lazy.grid.items
++import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+ import androidx.compose.foundation.rememberScrollState
+ import androidx.compose.foundation.shape.CircleShape
+ import androidx.compose.foundation.shape.RoundedCornerShape
+@@ -39,8 +45,10 @@ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+@@ -70,10 +78,14 @@ import com.nuvio.app.core.ui.skeleton
+ import com.nuvio.app.features.details.components.DetailPosterRailSection
+ import com.nuvio.app.features.details.components.ExpandableDescription
+ import com.nuvio.app.features.home.MetaPreview
++import com.nuvio.app.features.home.components.HomePosterCard
++import com.nuvio.app.features.home.stableKey
+ import com.nuvio.app.features.tmdb.TmdbMetadataService
+ import com.nuvio.app.core.poster.withCustomPosterUrls
+ import com.nuvio.app.features.watched.WatchedRepository
++import com.nuvio.app.features.watching.application.WatchingState
+ import com.nuvio.app.features.watchprogress.CurrentDateProvider
++import kotlinx.coroutines.launch
+ import nuvio.composeapp.generated.resources.*
+ import org.jetbrains.compose.resources.getString
+ import org.jetbrains.compose.resources.stringResource
+@@ -90,6 +102,7 @@ private sealed interface PersonDetailUiState {
+ fun PersonDetailScreen(
+     personId: Int,
+     personName: String,
++    externalId: String? = null,
+     initialProfilePhoto: String? = null,
+     avatarTransitionKey: String? = null,
+     preferCrew: Boolean = false,
+@@ -99,16 +112,43 @@ fun PersonDetailScreen(
+     animatedVisibilityScope: AnimatedVisibilityScope? = null,
+     modifier: Modifier = Modifier,
+ ) {
+-    var uiState by remember(personId) { mutableStateOf<PersonDetailUiState>(PersonDetailUiState.Loading) }
++    val personKey = externalId?.takeIf { it.isNotBlank() } ?: personId.toString()
++    val isAddonPerson = !externalId.isNullOrBlank()
++    var retryNonce by remember(personKey) { mutableIntStateOf(0) }
++    var uiState by remember(personKey) { mutableStateOf<PersonDetailUiState>(PersonDetailUiState.Loading) }
++    var totalScenes by remember(personKey) { mutableStateOf<Int?>(null) }
++    var hasMoreScenes by remember(personKey) { mutableStateOf(false) }
++    var nextScenePage by remember(personKey) { mutableIntStateOf(2) }
++    var isLoadingMore by remember(personKey) { mutableStateOf(false) }
++    val scope = rememberCoroutineScope()
+     val watchedUiState by remember {
+         WatchedRepository.ensureLoaded()
+         WatchedRepository.uiState
+     }.collectAsStateWithLifecycle()
+     val fullyWatchedSeriesKeys by WatchedRepository.fullyWatchedSeriesKeys.collectAsStateWithLifecycle()
+-    val resolvedAvatarTransitionKey = avatarTransitionKey ?: castAvatarSharedTransitionKey(personId)
++    val resolvedAvatarTransitionKey = avatarTransitionKey ?: castAvatarSharedTransitionKey(personKey)
+ 
+-    LaunchedEffect(personId) {
++    LaunchedEffect(personKey, retryNonce) {
+         uiState = PersonDetailUiState.Loading
++        totalScenes = null
++        hasMoreScenes = false
++        nextScenePage = 2
++        isLoadingMore = false
++        if (isAddonPerson) {
++            val page = AddonPersonService.fetchPerson(
++                externalId = externalId!!,
++                fallbackName = personName,
++                page = 1,
++            )
++            if (page != null) {
++                totalScenes = page.totalScenes
++                hasMoreScenes = page.hasMore
++                uiState = PersonDetailUiState.Success(page.detail)
++            } else {
++                uiState = PersonDetailUiState.Error(getString(Res.string.person_load_failed, personName))
++            }
++            return@LaunchedEffect
++        }
+         val detail = TmdbMetadataService.fetchPersonDetail(
+             personId = personId,
+             preferCrewCredits = preferCrew,
+@@ -124,6 +164,29 @@ fun PersonDetailScreen(
+         }
+     }
+ 
++    val loadMoreAddonScenes: () -> Unit = {
++        val ext = externalId
++        val current = (uiState as? PersonDetailUiState.Success)?.personDetail
++        if (ext != null && current != null && hasMoreScenes && !isLoadingMore) {
++            isLoadingMore = true
++            val pageToLoad = nextScenePage
++            scope.launch {
++                val next = AddonPersonService.fetchPerson(
++                    externalId = ext,
++                    fallbackName = current.name,
++                    page = pageToLoad,
++                )
++                if (next != null) {
++                    val merged = (current.movieCredits + next.detail.movieCredits).distinctBy { it.id }
++                    hasMoreScenes = next.hasMore && next.detail.movieCredits.isNotEmpty()
++                    nextScenePage = pageToLoad + 1
++                    uiState = PersonDetailUiState.Success(current.copy(movieCredits = merged))
++                }
++                isLoadingMore = false
++            }
++        }
++    }
++
+     Box(
+         modifier = modifier
+             .fillMaxSize()
+@@ -140,13 +203,16 @@ fun PersonDetailScreen(
+             )
+             is PersonDetailUiState.Error -> PersonDetailError(
+                 message = state.message,
+-                onRetry = {
+-                    uiState = PersonDetailUiState.Loading
+-                    // Retry will be triggered by the LaunchedEffect above if we reset
+-                },
++                onRetry = { retryNonce += 1 },
+             )
+             is PersonDetailUiState.Success -> PersonDetailContent(
+                 person = state.personDetail,
++                personKey = personKey,
++                isAddonPerson = isAddonPerson,
++                totalScenes = totalScenes,
++                hasMoreScenes = hasMoreScenes,
++                isLoadingMore = isLoadingMore,
++                onLoadMoreScenes = loadMoreAddonScenes,
+                 watchedKeys = watchedUiState.watchedKeys,
+                 fullyWatchedSeriesKeys = fullyWatchedSeriesKeys,
+                 onOpenMeta = onOpenMeta,
+@@ -179,6 +245,12 @@ fun PersonDetailScreen(
+ @OptIn(ExperimentalSharedTransitionApi::class)
+ private fun PersonDetailContent(
+     person: PersonDetail,
++    personKey: String,
++    isAddonPerson: Boolean,
++    totalScenes: Int?,
++    hasMoreScenes: Boolean,
++    isLoadingMore: Boolean,
++    onLoadMoreScenes: () -> Unit,
+     watchedKeys: Set<String>,
+     fullyWatchedSeriesKeys: Set<String> = emptySet(),
+     onOpenMeta: (MetaPreview) -> Unit,
+@@ -244,7 +316,7 @@ private fun PersonDetailContent(
+     val shouldTriggerCatalogHaptic by remember {
+         derivedStateOf { scrollState.value >= HAPTIC_TRIGGER_SCROLL_THRESHOLD_PX }
+     }
+-    var didTriggerCatalogHaptic by remember(person.tmdbId) { mutableStateOf(false) }
++    var didTriggerCatalogHaptic by remember(personKey) { mutableStateOf(false) }
+     LaunchedEffect(shouldTriggerCatalogHaptic, didTriggerCatalogHaptic) {
+         if (shouldTriggerCatalogHaptic && !didTriggerCatalogHaptic) {
+             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+@@ -283,6 +355,12 @@ private fun PersonDetailContent(
+                 if (useWideLayout) {
+                     WidePersonDetailContent(
+                         person = person,
++                        isAddonPerson = isAddonPerson,
++                        totalScenes = totalScenes,
++                        hasMoreScenes = hasMoreScenes,
++                        isLoadingMore = isLoadingMore,
++                        onLoadMoreScenes = onLoadMoreScenes,
++                        allCredits = allCredits,
+                         popularCredits = popularCredits,
+                         latestCredits = latestCredits,
+                         upcomingCredits = upcomingCredits,
+@@ -294,6 +372,79 @@ private fun PersonDetailContent(
+                         sharedTransitionScope = sharedTransitionScope,
+                         animatedVisibilityScope = animatedVisibilityScope,
+                     )
++                } else if (isAddonPerson) {
++                    val gridState = rememberLazyGridState()
++                    val shouldLoadMore by remember(hasMoreScenes, isLoadingMore, allCredits.size) {
++                        derivedStateOf {
++                            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
++                            hasMoreScenes && !isLoadingMore && allCredits.isNotEmpty() && lastVisible >= allCredits.lastIndex - 6
++                        }
++                    }
++                    LaunchedEffect(shouldLoadMore) {
++                        if (shouldLoadMore) onLoadMoreScenes()
++                    }
++                    LazyVerticalGrid(
++                        columns = GridCells.Fixed(2),
++                        state = gridState,
++                        modifier = Modifier
++                            .fillMaxSize()
++                            .windowInsetsPadding(WindowInsets.statusBars),
++                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 48.dp, bottom = 40.dp),
++                        horizontalArrangement = Arrangement.spacedBy(12.dp),
++                        verticalArrangement = Arrangement.spacedBy(16.dp),
++                    ) {
++                        item(span = { GridItemSpan(maxLineSpan) }, key = "stashdb-hero") {
++                            HeroSection(
++                                person = person,
++                                collapseProgress = 0f,
++                                fallbackProfilePhoto = initialProfilePhoto,
++                                avatarTransitionKey = avatarTransitionKey,
++                                sharedTransitionScope = sharedTransitionScope,
++                                animatedVisibilityScope = animatedVisibilityScope,
++                            )
++                        }
++                        item(span = { GridItemSpan(maxLineSpan) }, key = "stashdb-scenes-header") {
++                            Text(
++                                text = totalScenes?.let { "Scenes ($it)" } ?: "Scenes (${allCredits.size})",
++                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
++                                color = MaterialTheme.colorScheme.onSurface,
++                                modifier = Modifier.padding(top = 8.dp),
++                            )
++                        }
++                        items(
++                            items = allCredits,
++                            key = { it.stableKey() },
++                        ) { item ->
++                            HomePosterCard(
++                                item = item,
++                                useLandscapeBackdropMode = true,
++                                showLandscapeOverlay = false,
++                                isWatched = WatchingState.isPosterWatched(
++                                    watchedKeys = watchedKeys,
++                                    item = item,
++                                    fullyWatchedSeriesKeys = fullyWatchedSeriesKeys,
++                                ),
++                                onClick = { onOpenMeta(item) },
++                            )
++                        }
++                        if (hasMoreScenes) {
++                            item(span = { GridItemSpan(maxLineSpan) }, key = "stashdb-scenes-load-more") {
++                                Box(
++                                    modifier = Modifier
++                                        .fillMaxWidth()
++                                        .padding(top = 8.dp),
++                                    contentAlignment = Alignment.Center,
++                                ) {
++                                    Button(
++                                        onClick = onLoadMoreScenes,
++                                        enabled = !isLoadingMore,
++                                    ) {
++                                        Text(if (isLoadingMore) "Loading..." else "Load more scenes")
++                                    }
++                                }
++                            }
++                        }
++                    }
+                 } else {
+                     Column(
+                         modifier = Modifier
+@@ -365,6 +516,12 @@ private const val HAPTIC_TRIGGER_SCROLL_THRESHOLD_PX = 56
+ @OptIn(ExperimentalSharedTransitionApi::class)
+ private fun WidePersonDetailContent(
+     person: PersonDetail,
++    isAddonPerson: Boolean,
++    totalScenes: Int?,
++    hasMoreScenes: Boolean,
++    isLoadingMore: Boolean,
++    onLoadMoreScenes: () -> Unit,
++    allCredits: List<MetaPreview>,
+     popularCredits: List<MetaPreview>,
+     latestCredits: List<MetaPreview>,
+     upcomingCredits: List<MetaPreview>,
+@@ -384,6 +541,7 @@ private fun WidePersonDetailContent(
+     ) {
+         PersonIdentitySidebar(
+             person = person,
++            totalScenes = totalScenes,
+             fallbackProfilePhoto = fallbackProfilePhoto,
+             avatarTransitionKey = avatarTransitionKey,
+             sharedTransitionScope = sharedTransitionScope,
+@@ -399,6 +557,71 @@ private fun WidePersonDetailContent(
+                 .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.30f)),
+         )
+ 
++        if (isAddonPerson) {
++            val gridState = rememberLazyGridState()
++            val shouldLoadMore by remember(hasMoreScenes, isLoadingMore, allCredits.size) {
++                derivedStateOf {
++                    val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
++                    hasMoreScenes && !isLoadingMore && allCredits.isNotEmpty() && lastVisible >= allCredits.lastIndex - 8
++                }
++            }
++            LaunchedEffect(shouldLoadMore) {
++                if (shouldLoadMore) onLoadMoreScenes()
++            }
++            LazyVerticalGrid(
++                columns = GridCells.Adaptive(minSize = 230.dp),
++                state = gridState,
++                modifier = Modifier
++                    .weight(1f)
++                    .fillMaxHeight(),
++                contentPadding = PaddingValues(start = 40.dp, end = 40.dp, top = 8.dp, bottom = 48.dp),
++                horizontalArrangement = Arrangement.spacedBy(20.dp),
++                verticalArrangement = Arrangement.spacedBy(24.dp),
++            ) {
++                item(span = { GridItemSpan(maxLineSpan) }, key = "stashdb-scenes-header") {
++                    Text(
++                        text = totalScenes?.let { "Scenes ($it)" } ?: "Scenes (${allCredits.size})",
++                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
++                        color = MaterialTheme.colorScheme.onSurface,
++                    )
++                }
++                items(
++                    items = allCredits,
++                    key = { it.stableKey() },
++                ) { item ->
++                    HomePosterCard(
++                        item = item,
++                        useLandscapeBackdropMode = true,
++                        showLandscapeOverlay = false,
++                        isWatched = WatchingState.isPosterWatched(
++                            watchedKeys = watchedKeys,
++                            item = item,
++                            fullyWatchedSeriesKeys = fullyWatchedSeriesKeys,
++                        ),
++                        onClick = { onOpenMeta(item) },
++                    )
++                }
++                if (hasMoreScenes) {
++                    item(span = { GridItemSpan(maxLineSpan) }, key = "stashdb-scenes-load-more") {
++                        Box(
++                            modifier = Modifier
++                                .fillMaxWidth()
++                                .padding(top = 8.dp),
++                            contentAlignment = Alignment.Center,
++                        ) {
++                            Button(
++                                onClick = onLoadMoreScenes,
++                                enabled = !isLoadingMore,
++                            ) {
++                                Text(if (isLoadingMore) "Loading..." else "Load more scenes")
++                            }
++                        }
++                    }
++                }
++            }
++            return
++        }
++
+         Column(
+             modifier = Modifier
+                 .weight(1f)
+@@ -447,6 +670,7 @@ private fun WidePersonDetailContent(
+ @OptIn(ExperimentalSharedTransitionApi::class)
+ private fun PersonIdentitySidebar(
+     person: PersonDetail,
++    totalScenes: Int? = null,
+     fallbackProfilePhoto: String?,
+     avatarTransitionKey: String,
+     sharedTransitionScope: SharedTransitionScope?,
+@@ -481,8 +705,8 @@ private fun PersonIdentitySidebar(
+     val credits = remember(person.movieCredits, person.tvCredits) {
+         (person.movieCredits + person.tvCredits).distinctBy { it.id }
+     }
+-    val creditSummary = remember(credits) {
+-        buildCreditSummary(credits)
++    val creditSummary = remember(credits, totalScenes) {
++        totalScenes?.let { "$it scenes" } ?: buildCreditSummary(credits)
+     }
+ 
+     Column(
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailCastSection.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailCastSection.kt
+index e430bde..d073885 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailCastSection.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailCastSection.kt
+@@ -74,8 +74,8 @@ fun DetailCastSection(
+                     items = cast,
+                     key = { index, person -> "${person.name}-${person.role.orEmpty()}-${person.photo.orEmpty()}-$index" },
+                 ) { index, person ->
+-                    val sharedTransitionKey = person.tmdbId
+-                        ?.takeIf { it > 0 }
++                    val navKey = person.personNavigationKey
++                    val sharedTransitionKey = navKey
+                         ?.let { castAvatarSharedTransitionKey(it, occurrenceIndex = index) }
+                     CastItem(
+                         person = person,
+@@ -83,7 +83,7 @@ fun DetailCastSection(
+                         sizing = sizing,
+                         sharedTransitionScope = sharedTransitionScope,
+                         animatedVisibilityScope = animatedVisibilityScope,
+-                        onClick = if (onCastClick != null && person.tmdbId != null && person.tmdbId > 0) {
++                        onClick = if (onCastClick != null && navKey != null) {
+                             { onCastClick(person, sharedTransitionKey) }
+                         } else {
+                             null
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailPosterRailSection.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailPosterRailSection.kt
+index 60e68a7..aac953a 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailPosterRailSection.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/features/details/components/DetailPosterRailSection.kt
+@@ -69,7 +69,7 @@ fun DetailPosterRailSection(
+             val localizedBackdrop = rememberDetailBackdrop(
+                 item = item,
+                 language = tmdbSettings.language,
+-                enabled = landscape && (item.id.startsWith("tmdb:") || tmdbSettings.enabled && tmdbSettings.useArtwork),
++                enabled = landscape && !item.id.startsWith("stashdb:") && (item.id.startsWith("tmdb:") || tmdbSettings.enabled && tmdbSettings.useArtwork),
+             )
+             if (localizedBackdrop.isLoading) {
+                 SkeletonPoster(
+diff --git a/composeApp/src/commonMain/kotlin/com/nuvio/app/navigation/Routes.kt b/composeApp/src/commonMain/kotlin/com/nuvio/app/navigation/Routes.kt
+index 4d53e5b..fef2a84 100644
+--- a/composeApp/src/commonMain/kotlin/com/nuvio/app/navigation/Routes.kt
++++ b/composeApp/src/commonMain/kotlin/com/nuvio/app/navigation/Routes.kt
+@@ -55,6 +55,7 @@ data class PersonDetailRoute(
+     val personPhoto: String? = null,
+     val castAvatarTransitionKey: String? = null,
+     val preferCrew: Boolean = false,
++    val externalId: String? = null,
+ ) : AppRoute {
+     override val title: String
+         get() = personName

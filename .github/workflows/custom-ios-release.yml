@@ -1,0 +1,197 @@
+name: Custom iOS Release (StashDB Cast)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream NuvioMedia/NuvioMobile tag to build (blank = latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if release tag already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-ios-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.info.outputs.should_build }}
+      tag: ${{ steps.info.outputs.tag }}
+      title: ${{ steps.info.outputs.title }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check upstream NuvioMobile release
+        id: info
+        run: |
+          set -euo pipefail
+          REQ_TAG="${{ inputs.tag }}"
+          if [[ -n "$REQ_TAG" ]]; then
+            REL_JSON="$(gh api "repos/NuvioMedia/NuvioMobile/releases/tags/${REQ_TAG}")"
+          else
+            REL_JSON="$(gh api "repos/NuvioMedia/NuvioMobile/releases?per_page=10" --jq '[.[] | select(.draft == false) | select([.assets[].name | endswith(".ipa")] | any)][0]')"
+          fi
+          TAG="$(printf '%s' "$REL_JSON" | jq -r '.tag_name')"
+          TITLE="$(printf '%s' "$REL_JSON" | jq -r '.name // .tag_name')"
+          PRE="$(printf '%s' "$REL_JSON" | jq -r '.prerelease')"
+
+          if [[ -z "$TAG" || "$TAG" == "null" ]]; then
+            echo "Could not resolve upstream iOS release tag" >&2
+            exit 1
+          fi
+
+          EXISTS=false
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            EXISTS=true
+          fi
+
+          SHOULD_BUILD=false
+          if [[ "$EXISTS" == "false" || "${{ inputs.force }}" == "true" ]]; then
+            SHOULD_BUILD=true
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "title=${TITLE}"
+            echo "prerelease=${PRE}"
+            echo "should_build=${SHOULD_BUILD}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream iOS tag=${TAG}, exists=${EXISTS}, should_build=${SHOULD_BUILD}"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_PROPERTIES_BASE64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
+      TAG: ${{ needs.check.outputs.tag }}
+      TITLE: ${{ needs.check.outputs.title }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+      GRADLE_OPTS: -Dfile.encoding=UTF-8
+      IOS_CONFIGURATION: Release
+      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
+      NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
+    steps:
+      - name: Check out patch & sideload source repo
+        uses: actions/checkout@v4
+        with:
+          path: ci-meta
+          ref: custom
+
+      - name: Clone upstream NuvioMobile at target tag
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" https://github.com/NuvioMedia/NuvioMobile.git src
+
+      - name: Apply StashDB cast patch
+        working-directory: src
+        run: |
+          set -euo pipefail
+          git apply ../ci-meta/custom/stashdb-cast.patch || git apply --3way ../ci-meta/custom/stashdb-cast.patch
+          git status -s
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache Kotlin Native
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-ios-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Verify Xcode toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Write local.properties
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_PROPERTIES_BASE64}" ]]; then
+            echo "Missing NUVIO_LOCAL_PROPERTIES_BASE64 secret" >&2
+            exit 1
+          fi
+          printf '%s' "${RELEASE_PROPERTIES_BASE64}" | base64 --decode > local.properties
+          sed -i '' -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
+
+      - name: Prepare iOS dependencies
+        working-directory: src
+        run: ./scripts/prepare-ios-dependencies.sh
+
+      - name: Build unsigned full Release IPA
+        working-directory: src
+        run: ./scripts/build-ios-ipa.sh
+
+      - name: Publish GitHub Release and update AltStore/SideStore source
+        run: |
+          set -euo pipefail
+          IPA="$(find src/build/ios-ipa -maxdepth 1 -type f -name '*-full-release.ipa' -print -quit)"
+          if [[ -z "$IPA" || ! -f "$IPA" ]]; then
+            echo "No full-release IPA found" >&2
+            exit 1
+          fi
+
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "${GITHUB_REPOSITORY}" --yes --cleanup-tag
+          fi
+
+          NOTES="$(printf 'Custom unsigned iOS IPA based on NuvioMedia/NuvioMobile `%s`.\n\nIncludes:\n- StashDB cast click -> performer bio & 2-column scene grid (auto-paginated)\n\nSideload source (SideStore / AltStore / Feather):\n`https://raw.githubusercontent.com/%s/custom/store-beta.json`' "$TAG" "${GITHUB_REPOSITORY}")"
+
+          ARGS=(release create "$TAG" "$IPA" --repo "${GITHUB_REPOSITORY}" --target custom --title "Nuvio iOS ${TITLE}" --notes "$NOTES")
+          if [[ "$PRERELEASE" == "true" ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh "${ARGS[@]}"
+
+          # Update store-beta.json (and store.json for stable) on custom branch
+          REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+          PUB_DATE="$(printf '%s' "$REL_JSON" | jq -r '.published_at')"
+          IPA_NAME="$(basename "$IPA")"
+          DL_URL="$(printf '%s' "$REL_JSON" | jq -r --arg n "$IPA_NAME" '.assets[] | select(.name == $n) | .browser_download_url')"
+          printf '%s' "$NOTES" > "${RUNNER_TEMP}/release-notes.md"
+
+          SOURCES=(ci-meta/store-beta.json)
+          if [[ "$PRERELEASE" != "true" ]]; then
+            SOURCES+=(ci-meta/store.json)
+          fi
+          for SRC_JSON in "${SOURCES[@]}"; do
+            python3 src/scripts/update-store-source.py \
+              --source "$SRC_JSON" \
+              --ipa "$IPA" \
+              --release-notes "${RUNNER_TEMP}/release-notes.md" \
+              --release-version "$TAG" \
+              --release-date "$PUB_DATE" \
+              --download-url "$DL_URL"
+          done
+
+          cd ci-meta
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add store.json store-beta.json
+          if [[ -n "$(git status --porcelain -- store.json store-beta.json)" ]]; then
+            git commit -m "chore(store): publish iOS ${TAG}"
+            git push origin HEAD:custom
+          fi
