@@ -120,16 +120,30 @@ jobs:
           key: konan-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/gradle/libs.versions.toml') }}
           restore-keys: |
             konan-ios-${{ runner.os }}-${{ runner.arch }}-
+          save-always: true
 
-      - name: Select newest Xcode 26 and verify toolchain
+      - name: Select newest Xcode and verify toolchain
         run: |
-          XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)"
+          XCODE_APP="$({ ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null || true; } | sort -V | tail -n 1)"
           if [[ -n "$XCODE_APP" ]]; then
             echo "DEVELOPER_DIR=${XCODE_APP}/Contents/Developer" >> "$GITHUB_ENV"
             export DEVELOPER_DIR="${XCODE_APP}/Contents/Developer"
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+          XCODE_MAJOR="$(xcodebuild -version | sed -nE 's/^Xcode ([0-9]+).*/\1/p' | head -n 1)"
+          echo "XCODE_MAJOR=${XCODE_MAJOR}" >> "$GITHUB_ENV"
+
+      - name: Apply Xcode < 27 SDK compatibility shim
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [[ -n "${XCODE_MAJOR:-}" ]] && (( XCODE_MAJOR < 27 )); then
+            python3 ../ci-meta/custom/xcode26-compat.py .
+            git diff --stat iosApp/
+          else
+            echo "Xcode ${XCODE_MAJOR:-unknown} >= 27; skipping Xcode 26 compat shim."
+          fi
 
       - name: Write local.properties
         working-directory: src
