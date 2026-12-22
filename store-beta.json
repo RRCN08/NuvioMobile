@@ -18,7 +18,18 @@
       "iconURL": "https://raw.githubusercontent.com/NuvioMedia/NuvioMobile/0.4.11/iosApp/iosApp/Assets.xcassets/AppIcon.appiconset/app-icon-1024.png",
       "tintColor": "#1E88E5",
       "category": "entertainment",
-      "versions": [],
+      "versions": [
+        {
+          "version": "1.1.0-beta.10",
+          "buildVersion": "168",
+          "date": "2026-12-22T07:45:04Z",
+          "localizedDescription": "Custom unsigned iOS IPA based on NuvioMedia/NuvioMobile `1.1.0-beta.10`.\n\nIncludes:\n- StashDB cast click -> performer bio & 2-column scene grid (auto-paginated)\n\nSideload source (SideStore / AltStore / Feather):\n`https://raw.githubusercontent.com/RRCN08/NuvioMobile/custom/store-beta.json`",
+          "downloadURL": "https://github.com/RRCN08/NuvioMobile/releases/download/1.1.0-beta.10/nuvio-1.1.0-beta.10-full-release.ipa",
+          "size": 93034950,
+          "sha256": "753ccb6a68f7c397634cbd5e492111681d7628016c63e5ab548ba1f2eec4fd3c",
+          "minOSVersion": "16.1"
+        }
+      ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
